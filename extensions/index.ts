@@ -32,6 +32,10 @@ function resolveModel(ctx: ExtensionContext) {
   return pickCheapestAvailableModel(ctx.modelRegistry.getAvailable());
 }
 
+function titleRevision(ctx: ExtensionContext): string | undefined {
+  return ctx.sessionManager.getEntries().filter((entry) => entry.type === "session_info").at(-1)?.id;
+}
+
 async function generateTitle(
   pi: ExtensionAPI,
   prompt: string,
@@ -39,8 +43,9 @@ async function generateTitle(
   signal: AbortSignal,
 ): Promise<void> {
   const start = performance.now();
+  const revision = titleRevision(ctx);
   const model = resolveModel(ctx);
-  if (!model) return;
+  if (!model) throw new Error("No title model available");
 
   const response = await ctx.modelRegistry.complete(model, {
     systemPrompt: TITLE_PROMPT,
@@ -54,12 +59,13 @@ async function generateTitle(
   });
 
   // Cancellation must win even if the provider returns a successful late response.
-  if (signal.aborted || response.stopReason !== "stop" || pi.getSessionName()) return;
+  if (signal.aborted || titleRevision(ctx) !== revision) return;
+  if (response.stopReason !== "stop") throw new Error("Title generation did not finish");
   const title = normalizeSessionTitle(response.content
     .filter((part) => part.type === "text")
     .map((part) => part.text)
     .join("\n"));
-  if (!title) return;
+  if (!title) throw new Error("No usable title returned");
 
   pi.setSessionName(title);
   const elapsed = Math.round((performance.now() - start) / 100) / 10;
@@ -81,24 +87,56 @@ export default function registerAutoTitle(pi: ExtensionAPI): void {
     );
   });
 
-  pi.on("before_agent_start", (event, ctx) => {
-    if (attempted || pi.getSessionName()) return;
-    const prompt = event.prompt.trim();
-    if (!prompt) return;
+  function startTitle(prompt: string, ctx: ExtensionContext, manual = false): void {
+    pending?.abort();
+    if (!prompt) {
+      if (manual) ctx.ui.notify("No text to title. Use /auto-title <text>.", "warning");
+      return;
+    }
     attempted = true;
 
     const controller = new AbortController();
     pending = controller;
-    const timeout = setTimeout(() => controller.abort(), 30_000);
+    const timeout = setTimeout(() => {
+      controller.abort();
+      if (manual) ctx.ui.notify("Title generation timed out; existing title kept.", "warning");
+    }, 30_000);
     timeout.unref();
     controller.signal.addEventListener("abort", () => clearTimeout(timeout), { once: true });
 
-    // The first prompt must never wait for title generation.
+    // Neither automatic naming nor the command should block the main session.
     void generateTitle(pi, prompt, ctx, controller.signal)
-      .catch(() => {}) // Naming is best-effort; never retry or interrupt the main session.
+      .catch(() => {
+        if (manual && !controller.signal.aborted) {
+          ctx.ui.notify("Could not generate a title; existing title kept.", "warning");
+        }
+      })
       .finally(() => {
         clearTimeout(timeout);
         if (pending === controller) pending = undefined;
       });
+  }
+
+  pi.on("before_agent_start", (event, ctx) => {
+    if (attempted || pi.getSessionName()) return;
+    startTitle(event.prompt.trim(), ctx);
+  });
+
+  pi.registerCommand("auto-title", {
+    description: "Generate a title from supplied text, or the first user message",
+    handler: async (args, ctx) => {
+      let prompt = args.trim();
+      if (!prompt) {
+        const entry = ctx.sessionManager.getBranch().find(
+          (entry) => entry.type === "message" && entry.message.role === "user",
+        );
+        if (entry?.type === "message" && entry.message.role === "user") {
+          const content = entry.message.content;
+          prompt = (typeof content === "string" ? content : content
+            .filter((part) => part.type === "text").map((part) => part.text).join("\n")).trim();
+        }
+      }
+      startTitle(prompt, ctx, true);
+    },
   });
 }

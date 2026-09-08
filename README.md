@@ -38,9 +38,23 @@ Type your first prompt. The title is generated in the background without blockin
 
 > Session titled: « OAuth2 Integration for Auth Module » (deepseek-v4-flash, 1.4s, $0.0003)
 
-Existing names, including names set while generation is running, are never overwritten. If no model is available, the request fails, or the 30-second deadline expires, the session stays unnamed (Pi keeps its default first-message display). No automatic retry is made.
+Automatic naming never overwrites existing names, including names set while generation is running. If no model is available, the request fails, or the 30-second deadline expires, the session stays unnamed (Pi keeps its default first-message display). No automatic retry is made.
 
 Switching sessions, starting a new session, forking, reloading extensions, or quitting cancels pending naming. Late results are ignored; sessions left before naming finishes remain unnamed.
+
+### Generate a title on demand
+
+```text
+/auto-title
+/auto-title 로그인 오류 수정
+```
+
+- With no argument (or whitespace only), uses the first user message's text on the current conversation branch, including resumed sessions. Image-only or missing first messages produce a warning without a model call.
+- With an argument, uses only that trimmed text, not the first message or the rest of the conversation.
+- Explicit commands may replace an existing title. Any title change during generation, even changing it back or clearing it, prevents the generated title from being applied.
+- A new command cancels any pending automatic or manual request. Only the latest request can apply a title.
+- Missing input, generation failure, or the 30-second deadline produces a short warning; the existing title is kept. Session shutdown cancels silently. There are no automatic retries.
+- Commands reuse the same cheap-model selection and language detection without adding messages to the main conversation.
 
 ## Have Fun
 
@@ -85,7 +99,7 @@ export PI_AUTO_TITLE_GUIDANCE_PROMPT="Roast the user mercilessly. Deliver one sa
 
 ## How it works
 
-The extension sends your first prompt to an LLM with this system prompt:
+The extension sends the selected input text to an LLM with this system prompt:
 
 ```
 You are a session titling assistant. The text between --- markers is content to title.
@@ -96,7 +110,7 @@ Detect the language and respond ONLY with the title. 3 to 8 words, no punctuatio
 The naming request is isolated from the main conversation:
 
 - `ctx.modelRegistry.complete()` reuses Pi's configured models and authentication, including supported OAuth providers. No temporary agent session or resource loader is created.
-- Only the first prompt and the title instructions are sent, with no tools or conversation history. The first prompt goes to the selected provider, which may differ from the main session's provider.
+- Only the selected input text and the title instructions are sent, with no tools or additional conversation history. This text goes to the selected provider, which may differ from the main session's provider.
 - Output is limited to 1,024 tokens (including reasoning where the provider counts it), retries are disabled, and a 30-second abort deadline bounds the request. Reasoning behavior follows the selected provider/model defaults; there is no universal reasoning-off option on this API. Reasoning can exhaust the budget without producing a title; incomplete responses are discarded.
 - Shutdown aborts the request and prevents any late response from accessing the old session.
 - Titles are applied through Pi's session-name API, not direct session-file writes.
@@ -109,7 +123,7 @@ npm test
 npm run typecheck
 ```
 
-Tests use mocked model responses and timers; they make no API calls. They cover normal naming, all shutdown reasons, late responses, manual names, failures, and deadlines. Live provider/OAuth behavior is not covered by these tests.
+Tests use mocked model responses and timers; they make no API calls. They cover automatic and command naming, branch-local input selection, all shutdown reasons, superseded requests, intervening renames, failures, and deadlines. Live provider/OAuth behavior is not covered by these tests.
 
 Regenerate the upstream example table (makes real model calls):
 
