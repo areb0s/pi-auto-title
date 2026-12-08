@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeSessionTitle, pickCheapestAvailableModel } from "../extensions/title.ts";
+import { modelSpecSplits, normalizeSessionTitle, orderTitleCandidates, pickCheapestAvailableModel } from "../extensions/title.ts";
 
 test("normalizeSessionTitle strips quotes, prefix, and trailing punctuation", () => {
   assert.equal(normalizeSessionTitle('  "Organiser la revue finale !"\nignore'), "Organiser la revue finale");
@@ -22,4 +22,22 @@ test("pickCheapestAvailableModel sorts by output cost then input cost", () => {
   ];
 
   assert.equal(pickCheapestAvailableModel(models)?.id, "c");
+});
+
+test("orderTitleCandidates puts preferred first, dedupes, and keeps at least minAttempts", () => {
+  const mk = (id: string, output: number) => ({ provider: "p", id, reasoning: false, cost: { input: 0, output } });
+  const a = mk("a", 1), b = mk("b", 2), c = mk("c", 3), d = mk("d", 4);
+  assert.deepEqual(orderTitleCandidates([d], [c, a, d, b], 3).map((x) => x.id), ["d", "a", "b"]);
+  assert.deepEqual(orderTitleCandidates([d, c, b, a], [a], 3).map((x) => x.id), ["d", "c", "b", "a"]);
+  assert.deepEqual(orderTitleCandidates([], [], 3), []);
+});
+
+test("modelSpecSplits tries every provider/model boundary", () => {
+  assert.deepEqual(modelSpecSplits("og/deepseek/eco"), [
+    { provider: "og", modelId: "deepseek/eco" },
+    { provider: "og/deepseek", modelId: "eco" },
+  ]);
+  assert.deepEqual(modelSpecSplits("noslash"), []);
+  assert.deepEqual(modelSpecSplits("/x"), []);
+  assert.deepEqual(modelSpecSplits("x/"), []);
 });

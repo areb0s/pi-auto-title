@@ -38,7 +38,7 @@ Type your first prompt. The title is generated in the background without blockin
 
 > Session titled: « OAuth2 Integration for Auth Module » (deepseek-v4-flash, 1.4s, $0.0003)
 
-Automatic naming never overwrites existing names, including names set while generation is running. If no model is available, the request fails, or the 30-second deadline expires, the session stays unnamed (Pi keeps its default first-message display). No automatic retry is made.
+Automatic naming never overwrites existing names, including names set while generation is running. If a model fails or returns no usable title, the next candidate model is tried (see [Model](#model)). If every candidate fails or the 30-second deadline expires, the session stays unnamed (Pi keeps its default first-message display) and a short warning suggests `/auto-title`. The same model is never retried.
 
 Switching sessions, starting a new session, forking, reloading extensions, or quitting cancels pending naming. Late results are ignored; sessions left before naming finishes remain unnamed.
 
@@ -53,8 +53,8 @@ Switching sessions, starting a new session, forking, reloading extensions, or qu
 - With an argument, uses only that trimmed text, not the first message or the rest of the conversation.
 - Explicit commands may replace an existing title. Any title change during generation, even changing it back or clearing it, prevents the generated title from being applied.
 - A new command cancels any pending automatic or manual request. Only the latest request can apply a title.
-- Missing input, generation failure, or the 30-second deadline produces a short warning; the existing title is kept. Session shutdown cancels silently. There are no automatic retries.
-- Commands reuse the same cheap-model selection and language detection without adding messages to the main conversation.
+- Missing input, failure of every candidate model, or the 30-second deadline produces a short warning; the existing title is kept. Session shutdown cancels silently.
+- Commands reuse the same model order, fallback, and language detection without adding messages to the main conversation.
 
 ## Have Fun
 
@@ -79,15 +79,28 @@ Same prompt, completely different personalities: with a little creativity, your 
 
 ### Model
 
-By default, the cheapest available model is used (sorted by output cost, then input cost, non-reasoning preferred).
+Models are tried in this order until one returns a title:
 
-Override with `PI_AUTO_TITLE_MODEL` (format `provider/model`):
+1. `PI_AUTO_TITLE_MODEL`, if set.
+2. The `models` list in `~/.pi/agent/auto-title.json` (or `$PI_CODING_AGENT_DIR/auto-title.json`), in order.
+3. The cheapest available models (sorted by output cost, then input cost, non-reasoning preferred).
+
+Every preferred model is tried; cheapest models fill in until at least three attempts have been made. All attempts share the 30-second deadline.
+
+```json
+{
+  "models": [
+    "opengateway/deepseek/deepseek-v4.1-flash-eco",
+    "opengateway/deepseek/deepseek-v4.1-flash-ultrafast"
+  ]
+}
+```
+
+The file is read on every naming request, so edits apply without `/reload`. Model ids may contain slashes. Unknown entries and an invalid file produce a warning and are skipped.
 
 ```bash
 export PI_AUTO_TITLE_MODEL=openai/gpt-4o-mini
 ```
-
-If the model is not found, it falls back to the cheapest and logs a warning.
 
 ### Guidance
 
@@ -111,7 +124,7 @@ The naming request is isolated from the main conversation:
 
 - `ctx.modelRegistry.complete()` reuses Pi's configured models and authentication, including supported OAuth providers. No temporary agent session or resource loader is created.
 - Only the selected input text and the title instructions are sent, with no tools or additional conversation history. This text goes to the selected provider, which may differ from the main session's provider.
-- Output is limited to 1,024 tokens (including reasoning where the provider counts it), retries are disabled, and a 30-second abort deadline bounds the request. Reasoning behavior follows the selected provider/model defaults; there is no universal reasoning-off option on this API. Reasoning can exhaust the budget without producing a title; incomplete responses are discarded.
+- Output is limited to 1,024 tokens (including reasoning where the provider counts it), provider retries are disabled, and a 30-second abort deadline bounds the whole request including fallbacks. Reasoning behavior follows the selected provider/model defaults; there is no universal reasoning-off option on this API. Reasoning can exhaust the budget without producing a title; incomplete responses are discarded.
 - Shutdown aborts the request and prevents any late response from accessing the old session.
 - Titles are applied through Pi's session-name API, not direct session-file writes.
 
@@ -123,7 +136,7 @@ npm test
 npm run typecheck
 ```
 
-Tests use mocked model responses and timers; they make no API calls. They cover automatic and command naming, branch-local input selection, all shutdown reasons, superseded requests, intervening renames, failures, and deadlines. Live provider/OAuth behavior is not covered by these tests.
+Tests use mocked model responses, timers, and a temporary agent directory; they make no API calls. They cover automatic and command naming, branch-local input selection, all shutdown reasons, superseded requests, intervening renames, failures, model fallback and preference order, and deadlines. Live provider/OAuth behavior is not covered by these tests.
 
 Regenerate the upstream example table (makes real model calls):
 
