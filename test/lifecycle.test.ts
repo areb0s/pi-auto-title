@@ -1,33 +1,36 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext, ExtensionCommandContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import registerAutoTitle from "../extensions/index.ts";
 
-// Tests run in their own process; local user configuration must not select a different path.
-delete process.env.PI_AUTO_TITLE_MODEL;
+// Tests run in their own process; the user's own settings.json must not be read.
 const agentDir = mkdtempSync(join(tmpdir(), "pi-auto-title-test-"));
 process.env.PI_CODING_AGENT_DIR = agentDir;
 process.on("exit", () => rmSync(agentDir, { recursive: true, force: true }));
-const configPath = join(agentDir, "auto-title.json");
-const writeConfig = (content: string | undefined) => {
-  if (content === undefined) rmSync(configPath, { force: true });
-  else writeFileSync(configPath, content);
-};
+const settingsPath = join(agentDir, "settings.json");
+const writeSettings = (content: string | object) =>
+  writeFileSync(settingsPath, typeof content === "string" ? content : JSON.stringify(content));
+const titleModels = (models: unknown) => ({ extensionModels: { "pi-auto-title": models } });
 
 // Flush enough microtask/immediate turns for sequential fallback attempts to settle.
 const flush = async () => { for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
-type TestModel = { provider: string; id: string; name?: string; reasoning: boolean; cost: { input: number; output: number } };
-const model: TestModel = { provider: "test", id: "cheap", reasoning: false, cost: { input: 1, output: 1 } };
+type TestModel = { provider: string; id: string; name?: string; };
+const model: TestModel = { provider: "test", id: "title-model" };
 const response = (stopReason = "stop", text = "한국어 세션 제목") => ({
   stopReason,
   content: [{ type: "thinking", thinking: "not a title" }, { type: "text", text }],
   usage: { cost: { total: 0.001 } },
 });
 
-function harness(models: TestModel[] = [model], registry: TestModel[] = models) {
+/** Without `settings`, every registry model is listed for the extension, in order. */
+function harness(
+  registry: TestModel[] = [model],
+  settings: string | object = titleModels(registry.map((m) => `${m.provider}/${m.id}`)),
+) {
+  writeSettings(settings);
   const handlers = new Map<string, (event: object, ctx: ExtensionContext) => unknown>();
   const commands = new Map<string, { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> }>();
   const requests: { model: TestModel; replies: ReturnType<typeof Promise.withResolvers<ReturnType<typeof response>>>; options: typeof options }[] = [];
@@ -55,8 +58,9 @@ function harness(models: TestModel[] = [model], registry: TestModel[] = models) 
     },
   } as unknown as ExtensionAPI;
   const ctx = {
+    cwd: agentDir,
     modelRegistry: {
-      getAvailable: () => models,
+      getAvailable: () => registry,
       find: (provider: string, id: string) => registry.find((m) => m.provider === provider && m.id === id),
       complete: (selected: TestModel, context: typeof request, opts: typeof options) => {
         assert.ok(registry.includes(selected));
@@ -149,7 +153,6 @@ test("empty prompts, existing conversations and unavailable models are skipped",
   h.start();
   assert.equal(h.calls, 0);
   const missing = harness();
-  missing.ctx.modelRegistry.getAvailable = () => [];
   missing.ctx.modelRegistry.find = () => undefined;
   missing.start();
   await flush();
@@ -329,16 +332,15 @@ test("rename then restore or clear during generation is preserved without relyin
 });
 
 test("manual failure warns and retains the old title without retrying", async () => {
-  for (const failure of ["rejection", "error", "length", "empty", "no-model"]) {
+  for (const failure of ["rejection", "error", "length", "empty"]) {
     const h = harness();
     h.rename("Existing title");
-    if (failure === "no-model") h.ctx.modelRegistry.getAvailable = () => [];
     await h.command("input");
     if (failure === "rejection") h.replies.reject(new Error("private provider error"));
-    else if (failure !== "no-model") h.replies.resolve(response(failure === "empty" ? "stop" : failure, ""));
+    else h.replies.resolve(response(failure === "empty" ? "stop" : failure, ""));
     await flush();
     assert.equal(h.name, "Existing title");
-    assert.equal(h.calls, failure === "no-model" ? 0 : 1);
+    assert.equal(h.calls, 1);
     assert.equal(h.notifications.length, 1);
     assert.match(h.notifications[0], /Could not generate/);
     assert.doesNotMatch(h.notifications[0], /private provider error/);
@@ -373,29 +375,33 @@ test("manual shutdown clears timeout and does not notify or access stale context
   assert.equal(h.notifications.length, 0);
 });
 
-const m = (provider: string, id: string, output: number): TestModel => ({ provider, id, name: id, reasoning: false, cost: { input: output, output } });
+const m = (provider: string, id: string): TestModel => ({ provider, id, name: id });
 
-test("failed attempts fall back to the next cheapest model, capped at three attempts", async () => {
-  const models = [m("p", "e", 5), m("p", "a", 1), m("p", "d", 4), m("p", "b", 2), m("p", "c", 3)];
-  const h = harness(models);
+test("listed models are tried once each in order; an unlisted model is never called", async () => {
+  const registry = [
+    m("p", "unlisted"), m("p", "d"), m("p", "c"), m("gateway/nested", "model"), m("gateway", "deepseek/flash-eco"),
+  ];
+  const listed = ["gateway/deepseek/flash-eco", " gateway/nested/model ", "p/c", "p/c", "p/d"];
+  const h = harness(registry, titleModels(listed));
   h.start();
-  assert.equal(h.requests[0].model.id, "a");
-  h.requests[0].replies.reject(new Error("503"));
-  await flush();
-  assert.equal(h.requests[1].model.id, "b");
-  h.requests[1].replies.resolve(response("length", ""));
-  await flush();
-  assert.equal(h.requests[2].model.id, "c");
-  h.requests[2].replies.resolve(response("stop", "  "));
-  await flush();
-  assert.equal(h.calls, 3);
+  const failures = [
+    () => h.replies.reject(new Error("503")),
+    () => h.replies.resolve(response("length", "")),
+    () => h.replies.resolve(response("stop", "  ")),
+    () => h.replies.resolve(response("error")),
+  ];
+  for (const fail of failures) {
+    fail();
+    await flush();
+  }
+  assert.deepEqual(h.requests.map((r) => r.model.id), ["deepseek/flash-eco", "model", "c", "d"]);
   assert.equal(h.name, undefined);
   assert.equal(h.notifications.length, 1);
   assert.match(h.notifications[0], /Auto-title could not generate/);
 });
 
 test("fallback success titles the session once and names the model used", async () => {
-  const h = harness([m("p", "a", 1), m("p", "b", 2)]);
+  const h = harness([m("p", "a"), m("p", "b")]);
   h.start();
   h.requests[0].replies.reject(new Error("502"));
   await flush();
@@ -406,60 +412,85 @@ test("fallback success titles the session once and names the model used", async 
   assert.match(h.notifications[0], /Fallback title.*\(b,/);
 });
 
-test("auto-title.json models are tried first in order, including ids with slashes", async () => {
-  const preferred = m("gateway", "deepseek/flash-eco", 9);
-  const second = m("gateway/nested", "model", 8);
-  const models = [m("p", "cheap", 1), preferred, second];
-  writeConfig(JSON.stringify({ models: ["gateway/deepseek/flash-eco", " gateway/nested/model "] }));
-  try {
-    const h = harness(models);
+test("an unknown listed model is skipped with a warning, never replaced by an unlisted one", async () => {
+  const h = harness([m("p", "unlisted"), m("p", "b")], titleModels(["missing/model", "p/b"]));
+  h.start();
+  assert.deepEqual(h.requests.map((r) => r.model.id), ["b"]);
+  assert.match(h.notifications[0], /"missing\/model" not found/);
+
+  const none = harness([m("p", "unlisted")], titleModels(["missing/model"]));
+  await none.command("input");
+  await flush();
+  assert.equal(none.calls, 0);
+  assert.match(none.notifications[1], /Could not generate/);
+});
+
+for (const [label, settings] of Object.entries<string | object>({
+  "no extensionModels": {},
+  "only another extension's models": { extensionModels: { "bias-memory": ["p/a"] } },
+  "an empty list": titleModels([]),
+  "blank entries": titleModels([" "]),
+  "a string instead of a list": titleModels("p/a"),
+  "a non-string entry": titleModels(["p/a", 1]),
+  "broken JSON": "{ not json",
+})) {
+  test(`${label} in settings.json: no model is called and the notice says what to set`, async () => {
+    const h = harness([m("p", "a")], settings);
     h.start();
-    assert.equal(h.requests[0].model, preferred);
-    h.requests[0].replies.reject(new Error("down"));
+    h.start("second prompt");
     await flush();
-    assert.equal(h.requests[1].model, second);
-    h.requests[1].replies.reject(new Error("down"));
+    assert.equal(h.notifications.length, 1, "automatic naming warns once per session");
+    await h.command("input");
     await flush();
-    assert.equal(h.requests[2].model.id, "cheap");
-    h.requests[2].replies.resolve(response());
+    assert.equal(h.calls, 0);
+    assert.equal(h.notifications.length, 2);
+    for (const notice of h.notifications) {
+      assert.ok(notice.includes(settingsPath));
+      assert.ok(notice.includes('"extensionModels": { "pi-auto-title": ["provider/model", "provider/fallback-model"] }'));
+    }
+  });
+}
+
+test("auto-title.json, PI_AUTO_TITLE_MODEL and project settings do not choose a model", async () => {
+  const oldConfig = join(agentDir, "auto-title.json");
+  const projectDir = join(agentDir, ".pi");
+  writeFileSync(oldConfig, JSON.stringify({ models: ["p/a"] }));
+  mkdirSync(projectDir);
+  writeFileSync(join(projectDir, "settings.json"), JSON.stringify(titleModels(["p/a"])));
+  process.env.PI_AUTO_TITLE_MODEL = "p/a";
+  try {
+    const unset = harness([m("p", "a"), m("p", "b")], {});
+    unset.start();
+    await unset.command("input");
     await flush();
-    assert.equal(h.calls, 3);
-    assert.equal(h.name, "한국어 세션 제목");
+    assert.equal(unset.calls, 0);
+
+    const set = harness([m("p", "a"), m("p", "b")], titleModels(["p/b"]));
+    set.start();
+    set.replies.reject(new Error("503"));
+    await flush();
+    assert.deepEqual(set.requests.map((r) => r.model.id), ["b"]);
   } finally {
-    writeConfig(undefined);
+    delete process.env.PI_AUTO_TITLE_MODEL;
+    rmSync(oldConfig);
+    rmSync(projectDir, { recursive: true });
   }
 });
 
-test("PI_AUTO_TITLE_MODEL precedes auto-title.json; unknown specs and invalid config warn", async () => {
-  const models = [m("p", "cheap", 1), m("p", "env", 9), m("p", "file", 8)];
-  writeConfig(JSON.stringify({ models: ["p/file", "missing/model"] }));
-  process.env.PI_AUTO_TITLE_MODEL = "p/env";
-  try {
-    const h = harness(models);
-    h.start();
-    assert.deepEqual(h.requests.map((r) => r.model.id), ["env"]);
-    assert.equal(h.notifications.length, 1);
-    assert.match(h.notifications[0], /"missing\/model" not found/);
-    h.replies.resolve(response());
-    await flush();
-    assert.equal(h.name, "한국어 세션 제목");
-
-    delete process.env.PI_AUTO_TITLE_MODEL;
-    writeConfig("{ not json");
-    const invalid = harness(models);
-    invalid.start();
-    assert.equal(invalid.requests[0].model.id, "cheap");
-    assert.match(invalid.notifications[0], /auto-title\.json: expected/);
-    invalid.replies.resolve(response());
-    await flush();
-  } finally {
-    delete process.env.PI_AUTO_TITLE_MODEL;
-    writeConfig(undefined);
-  }
+test("an edited model list applies to the next request without a reload", async () => {
+  const h = harness([m("p", "a"), m("p", "b")], {});
+  h.start();
+  assert.equal(h.calls, 0);
+  writeSettings(titleModels(["p/b"]));
+  await h.command("input");
+  assert.deepEqual(h.requests.map((r) => r.model.id), ["b"]);
+  h.replies.resolve(response());
+  await flush();
+  assert.equal(h.name, "한국어 세션 제목");
 });
 
 test("shutdown or rename between attempts stops the fallback chain silently", async () => {
-  const shutdown = harness([m("p", "a", 1), m("p", "b", 2)]);
+  const shutdown = harness([m("p", "a"), m("p", "b")]);
   shutdown.start();
   shutdown.emit("session_shutdown", { reason: "quit" });
   shutdown.deactivate();
@@ -469,7 +500,7 @@ test("shutdown or rename between attempts stops the fallback chain silently", as
   assert.equal(shutdown.staleAccesses, 0);
   assert.equal(shutdown.notifications.length, 0);
 
-  const renamed = harness([m("p", "a", 1), m("p", "b", 2)]);
+  const renamed = harness([m("p", "a"), m("p", "b")]);
   await renamed.command("input");
   renamed.rename("Manual");
   renamed.requests[0].replies.reject(new Error("503"));

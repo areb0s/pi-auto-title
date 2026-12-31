@@ -9,13 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Ordered model preference list in `~/.pi/agent/auto-title.json` (`{"models": ["provider/model", ...]}`), read on every request so no restart is needed.
-- Fallback: when a model fails, returns an incomplete response, or returns no usable title, the next candidate is tried (preferred models, then cheapest available; at least three attempts) within the same 30-second deadline.
+- Fallback: when a model fails, returns an incomplete response, or returns no usable title, the next model in your list is tried within the same 30-second deadline.
 
 ### Changed
 
+- **Breaking:** models must be listed in `~/.pi/agent/settings.json` under `extensionModels["pi-auto-title"]` (`["provider/model", "provider/fallback-model"]`). Only listed models are called, in order. Without a list, automatic naming and `/auto-title` call no model and warn with what to set. The list is read on every request, so edits apply without `/reload`.
+- Model ids may contain slashes (e.g. `opengateway/deepseek/deepseek-v4.1-flash-eco`).
 - Automatic naming now warns once when it fails or times out instead of failing silently.
-- `PI_AUTO_TITLE_MODEL` accepts model ids containing slashes (e.g. `opengateway/deepseek/deepseek-v4.1-flash-eco`) and falls back to the other candidates instead of being the only model tried.
+
+### Removed
+
+- **Breaking:** automatic selection of the cheapest available model.
+- **Breaking:** the `PI_AUTO_TITLE_MODEL` environment variable.
 
 ## [1.0.1] - 2026-07-21
 

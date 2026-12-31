@@ -5,7 +5,8 @@ import {
   getAgentDir,
   ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
-import { normalizeSessionTitle, pickCheapestAvailableModel } from "../extensions/title.ts";
+import { configuredModels } from "../extensions/index.ts";
+import { normalizeSessionTitle } from "../extensions/title.ts";
 
 const CORE_PROMPT = [
   "You are a session titling assistant. The text between --- markers is content to title.",
@@ -48,9 +49,11 @@ async function generateTitle(prompt: string, model: any, guidance?: string): Pro
 async function main() {
   const runtime = await ModelRuntime.create();
   const available = await runtime.getAvailable();
-  const model = pickCheapestAvailableModel(available);
+  const model = configuredModels(process.cwd())
+    .map((spec) => available.find((m) => `${m.provider}/${m.id}` === spec))
+    .find((m) => m !== undefined);
   if (!model) {
-    console.error("No model available");
+    console.error('No available model in extensionModels["pi-auto-title"] of settings.json');
     process.exit(1);
   }
   console.log(`Model: ${model.provider}/${model.id} ($${model.cost.output}/M output)`);

@@ -14,7 +14,7 @@ Fork of [@nerisma/pi-auto-title](https://github.com/sebastienservouze/pi-auto-ti
 
 <div align="center">
 
-Auto-names your Pi sessions from their first prompt, using the cheapest available model. No config needed. Roasting encouraged.
+Auto-names your Pi sessions from their first prompt, using only the models you choose. Roasting encouraged.
 
 <p style="color: #8b949e; font-size: 13px; margin: 0;">You type:</p>
 <p style="margin: 4px 0 12px 0;"><em>"We need to refactor the entire authentication layer to support OAuth2 with Google, GitHub, and Microsoft, while keeping backward compat for 200k users on the legacy password flow"</em></p>
@@ -32,13 +32,36 @@ pi install git:github.com/areb0s/pi-auto-title
 /reload
 ```
 
+## Set your models (required)
+
+There is no default model. Until you list at least one, neither automatic naming nor `/auto-title` calls a model; you only get a warning saying what to set.
+
+Add this to `~/.pi/agent/settings.json` (or `$PI_CODING_AGENT_DIR/settings.json`), with your own models as `provider/model`:
+
+```json
+{
+  "extensionModels": {
+    "pi-auto-title": [
+      "opengateway/deepseek/deepseek-v4.1-flash-eco",
+      "opengateway/deepseek/deepseek-v4.1-flash-ultrafast"
+    ]
+  }
+}
+```
+
+If the file already has `extensionModels`, add only the `pi-auto-title` entry to it.
+
+- The first model is tried first. The rest are fallbacks, tried in order when the one before fails. For no fallback, list one model.
+- Models outside the list are never called. An entry Pi does not know is skipped with a warning.
+- The list is read on every naming request, so edits apply without `/reload`. Project settings (`.pi/settings.json`) are not used.
+
 ## Usage
 
 Type your first prompt. The title is generated in the background without blocking your session.
 
 > Session titled: « OAuth2 Integration for Auth Module » (deepseek-v4-flash, 1.4s, $0.0003)
 
-Automatic naming never overwrites existing names, including names set while generation is running. If a model fails or returns no usable title, the next candidate model is tried (see [Model](#model)). If every candidate fails or the 30-second deadline expires, the session stays unnamed (Pi keeps its default first-message display) and a short warning suggests `/auto-title`. The same model is never retried.
+Automatic naming never overwrites existing names, including names set while generation is running. If a model fails or returns no usable title, the next model in your list is tried (see [Set your models](#set-your-models-required)). If every listed model fails or the 30-second deadline expires, the session stays unnamed (Pi keeps its default first-message display) and a short warning suggests `/auto-title`. The same model is never retried.
 
 Switching sessions, starting a new session, forking, reloading extensions, or quitting cancels pending naming. Late results are ignored; sessions left before naming finishes remain unnamed.
 
@@ -53,8 +76,8 @@ Switching sessions, starting a new session, forking, reloading extensions, or qu
 - With an argument, uses only that trimmed text, not the first message or the rest of the conversation.
 - Explicit commands may replace an existing title. Any title change during generation, even changing it back or clearing it, prevents the generated title from being applied.
 - A new command cancels any pending automatic or manual request. Only the latest request can apply a title.
-- Missing input, failure of every candidate model, or the 30-second deadline produces a short warning; the existing title is kept. Session shutdown cancels silently.
-- Commands reuse the same model order, fallback, and language detection without adding messages to the main conversation.
+- Missing input, failure of every listed model, or the 30-second deadline produces a short warning; the existing title is kept. Session shutdown cancels silently.
+- Commands use the same model list, fallback, and language detection without adding messages to the main conversation.
 
 ## Have Fun
 
@@ -75,36 +98,9 @@ Here is the same prompt with different guidance (opencode-go/deepseek-v4-flash):
 
 Same prompt, completely different personalities: with a little creativity, your session title can cheer you on, roast you, or turn your to-do list into a disaster movie.
 
-## Configuration (not mandatory)
+## Guidance (optional)
 
-### Model
-
-Models are tried in this order until one returns a title:
-
-1. `PI_AUTO_TITLE_MODEL`, if set.
-2. The `models` list in `~/.pi/agent/auto-title.json` (or `$PI_CODING_AGENT_DIR/auto-title.json`), in order.
-3. The cheapest available models (sorted by output cost, then input cost, non-reasoning preferred).
-
-Every preferred model is tried; cheapest models fill in until at least three attempts have been made. All attempts share the 30-second deadline.
-
-```json
-{
-  "models": [
-    "opengateway/deepseek/deepseek-v4.1-flash-eco",
-    "opengateway/deepseek/deepseek-v4.1-flash-ultrafast"
-  ]
-}
-```
-
-The file is read on every naming request, so edits apply without `/reload`. Model ids may contain slashes. Unknown entries and an invalid file produce a warning and are skipped.
-
-```bash
-export PI_AUTO_TITLE_MODEL=openai/gpt-4o-mini
-```
-
-### Guidance
-
-Be specific: cheap models respond better to explicit directions than vague vibes.
+Be specific: small models respond better to explicit directions than vague vibes.
 
 ```bash
 export PI_AUTO_TITLE_GUIDANCE_PROMPT="Roast the user mercilessly. Deliver one savage comedian-style punchline under 6 words"
@@ -136,9 +132,9 @@ npm test
 npm run typecheck
 ```
 
-Tests use mocked model responses, timers, and a temporary agent directory; they make no API calls. They cover automatic and command naming, branch-local input selection, all shutdown reasons, superseded requests, intervening renames, failures, model fallback and preference order, and deadlines. Live provider/OAuth behavior is not covered by these tests.
+Tests use mocked model responses, timers, and a temporary agent directory; they make no API calls. They cover automatic and command naming, branch-local input selection, all shutdown reasons, superseded requests, intervening renames, failures, the configured model list and its fallback order, missing model settings, and deadlines. Live provider/OAuth behavior is not covered by these tests.
 
-Regenerate the upstream example table (makes real model calls):
+Regenerate the upstream example table (makes real model calls with the first available model in your list):
 
 ```bash
 node --experimental-strip-types test/gen-examples.ts

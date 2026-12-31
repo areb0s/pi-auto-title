@@ -1,13 +1,11 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { modelSpecSplits, normalizeSessionTitle, orderTitleCandidates } from "./title.ts";
+import { getAgentDir, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { modelSpecSplits, normalizeSessionTitle } from "./title.ts";
 
 /** Total deadline for one naming request, across all model attempts. */
 const DEADLINE_MS = 30_000;
-/** Minimum number of models tried before giving up (preferred models are always all tried). */
-const MIN_ATTEMPTS = 3;
-const CONFIG_FILE = "auto-title.json";
+/** This extension's key under `extensionModels` in Pi's global settings.json. */
+const SETTINGS_KEY = "pi-auto-title";
 
 const CORE_PROMPT = [
   "You are a session titling assistant. The text between --- markers is content to title.",
@@ -20,45 +18,27 @@ const TITLE_PROMPT = EXTRA_GUIDANCE
   ? `${CORE_PROMPT}\n\nExtra guidance: ${EXTRA_GUIDANCE}`
   : CORE_PROMPT;
 
-/** Read the ordered `models` list from <agentDir>/auto-title.json. Missing file means no preference. */
-function readConfiguredModels(ctx: ExtensionContext): string[] {
-  const path = join(getAgentDir(), CONFIG_FILE);
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      ctx.ui.notify(`${CONFIG_FILE}: could not be read — using cheapest models`, "warning");
-    }
-    return [];
-  }
-  try {
-    const models = (JSON.parse(raw.replace(/^\uFEFF/, "")) as { models?: unknown })?.models;
-    if (models === undefined) return [];
-    if (!Array.isArray(models) || !models.every((spec) => typeof spec === "string")) throw new Error("invalid models");
-    return models.map((spec) => spec.trim()).filter(Boolean);
-  } catch {
-    ctx.ui.notify(`${CONFIG_FILE}: expected {"models": ["provider/model", ...]} — using cheapest models`, "warning");
-    return [];
-  }
+/**
+ * The only models this extension may call, in attempt order. Read from disk on every request, so edits
+ * apply without /reload. Empty when the setting is missing or is not a list of strings.
+ */
+export function configuredModels(cwd: string): string[] {
+  const settings = SettingsManager.create(cwd, getAgentDir()).getGlobalSettings() as {
+    extensionModels?: Record<string, unknown> | null;
+  };
+  const specs = settings.extensionModels?.[SETTINGS_KEY];
+  if (!Array.isArray(specs) || !specs.every((spec) => typeof spec === "string")) return [];
+  return [...new Set(specs.map((spec) => spec.trim()).filter(Boolean))];
 }
 
-/**
- * Candidate models in attempt order: PI_AUTO_TITLE_MODEL, then auto-title.json `models`,
- * then the cheapest available models.
- */
-function resolveCandidates(ctx: ExtensionContext) {
-  const envSpec = process.env.PI_AUTO_TITLE_MODEL?.trim();
-  const specs = [...(envSpec ? [envSpec] : []), ...readConfiguredModels(ctx)];
-  const preferred = [];
-  for (const spec of specs) {
+function resolveModels(specs: string[], ctx: ExtensionContext) {
+  return specs.flatMap((spec) => {
     const found = modelSpecSplits(spec)
       .map(({ provider, modelId }) => ctx.modelRegistry.find(provider, modelId))
       .find((model) => model !== undefined);
-    if (found) preferred.push(found);
-    else ctx.ui.notify(`Auto-title model "${spec}" not found (expected provider/model) — skipped`, "warning");
-  }
-  return orderTitleCandidates(preferred, ctx.modelRegistry.getAvailable(), MIN_ATTEMPTS);
+    if (!found) ctx.ui.notify(`Auto-title model "${spec}" not found (expected provider/model) — skipped`, "warning");
+    return found ?? [];
+  });
 }
 
 function titleRevision(ctx: ExtensionContext): string | undefined {
@@ -68,15 +48,14 @@ function titleRevision(ctx: ExtensionContext): string | undefined {
 async function generateTitle(
   pi: ExtensionAPI,
   prompt: string,
+  specs: string[],
   ctx: ExtensionContext,
   signal: AbortSignal,
 ): Promise<void> {
   const start = performance.now();
   const revision = titleRevision(ctx);
-  const candidates = resolveCandidates(ctx);
-  if (candidates.length === 0) throw new Error("No title model available");
 
-  for (const model of candidates) {
+  for (const model of resolveModels(specs, ctx)) {
     if (signal.aborted || titleRevision(ctx) !== revision) return;
     let title: string | undefined;
     let cost = 0;
@@ -101,7 +80,7 @@ async function generateTitle(
         cost = response.usage.cost.total;
       }
     } catch {
-      // Provider failure: fall through to the next candidate.
+      // Provider failure: fall through to the next configured model.
     }
     if (signal.aborted || titleRevision(ctx) !== revision) return;
     if (!title) continue;
@@ -136,6 +115,15 @@ export default function registerAutoTitle(pi: ExtensionAPI): void {
     }
     attempted = true;
 
+    const specs = configuredModels(ctx.cwd);
+    if (specs.length === 0) {
+      ctx.ui.notify(
+        `Auto-title needs a model: set "extensionModels": { "${SETTINGS_KEY}": ["provider/model", "provider/fallback-model"] } in ${join(getAgentDir(), "settings.json")}, then run /auto-title.`,
+        "warning",
+      );
+      return;
+    }
+
     const controller = new AbortController();
     pending = controller;
     const timeout = setTimeout(() => {
@@ -148,7 +136,7 @@ export default function registerAutoTitle(pi: ExtensionAPI): void {
     controller.signal.addEventListener("abort", () => clearTimeout(timeout), { once: true });
 
     // Neither automatic naming nor the command should block the main session.
-    void generateTitle(pi, prompt, ctx, controller.signal)
+    void generateTitle(pi, prompt, specs, ctx, controller.signal)
       .catch(() => {
         if (controller.signal.aborted) return;
         ctx.ui.notify(manual
